@@ -1,0 +1,761 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Goblin Core SBE (Simple Binary Encoding) wire schema - the binary alternative to
+  RESP, switched on by the GOBLINS! magic. Codegen is a maintainer step (like
+  `capnp compile` / gperf): run SbeTool on this file to regenerate the header-only
+  C++ codecs under sbe/generated/. Ordinary builds only compile the generated
+  headers - SBE C++ has no runtime library.
+
+  LOCKSTEP EXTENSION (goblin adds commands weekly - this is the rule):
+    * templateId is a PERMANENT command id. A new command takes the next unused id,
+      APPENDED. Never renumber, never reuse a retired id. This file is the ledger.
+    * Fields within a message are APPEND-ONLY: a new arg is appended (a fixed field
+      after the block, or a group / var-data after the existing ones) tagged
+      sinceVersion="V". This keeps the schema auditable; it is not a cross-version
+      compatibility promise. Clients and servers must use the exact same release.
+    * Bump the schema `version` on each additive change.
+    * Replies are a small generic set reused by every command. New reply shapes
+      and requests both take the next unused template id; existing ids never move.
+
+  ID PLAN:
+    * Reply messages (server -> client): ids 1-15, then appended ids as needed.
+    * Request messages (client -> server): ids 16-124, then appended ids as needed.
+-->
+<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
+                   package="goblin_sbe"
+                   id="7"
+                   version="2"
+                   semanticVersion="1.2"
+                   description="Goblin Core SBE wire (binary alternative to RESP)"
+                   byteOrder="littleEndian">
+  <types>
+    <composite name="messageHeader" description="SBE message header (8 bytes)">
+      <type name="blockLength" primitiveType="uint16"/>
+      <type name="templateId"  primitiveType="uint16"/>
+      <type name="schemaId"    primitiveType="uint16"/>
+      <type name="version"     primitiveType="uint16"/>
+    </composite>
+    <composite name="groupSizeEncoding" description="repeating-group dimensions">
+      <type name="blockLength" primitiveType="uint16"/>
+      <!-- SBE caps numInGroup at uint16 (65535 elements per group). A reply larger
+           than that (a huge-leaderboard ZRANGE 0 -1) must paginate/chunk; the
+           dispatch guards against overflow rather than truncating silently. -->
+      <type name="numInGroup"  primitiveType="uint16"/>
+    </composite>
+    <composite name="varData" description="variable-length byte string (binary-safe)">
+      <type name="length"  primitiveType="uint32" maxValue="1073741824"/>
+      <type name="varData" primitiveType="uint8" length="0"/>
+    </composite>
+  </types>
+
+  <!-- ================= Reply messages (ids 1-15, generic, reused) ================= -->
+  <!-- The vocabulary command.cpp actually emits: error / integer / bulk / null-bulk /
+       simple-string / array / withscores. Doubles ride native (no restringify).
+       Reserved-but-not-yet-defined: BulkReply=6 (added with the first command that
+       returns a single bulk string, e.g. GET). -->
+  <sbe:message name="NilReply"    id="1" description="null bulk (key/member absent)"/>
+  <sbe:message name="StatusReply" id="2" description="simple string, e.g. OK / PONG">
+    <data name="status" id="1" type="varData"/>
+  </sbe:message>
+  <sbe:message name="ErrorReply"  id="3" description="error code + message">
+    <data name="code"    id="1" type="varData"/>
+    <data name="message" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="IntReply"    id="4" description="integer reply">
+    <field name="value" id="1" type="int64"/>
+  </sbe:message>
+  <sbe:message name="DoubleReply" id="5" description="native double reply (e.g. ZSCORE)">
+    <field name="value" id="1" type="double"/>
+  </sbe:message>
+  <sbe:message name="BulkReply"   id="6" description="one bulk string (e.g. GET)">
+    <data name="value" id="1" type="varData"/>
+  </sbe:message>
+  <sbe:message name="ArrayReply"  id="7" description="array of bulk strings (e.g. ZRANGE)">
+    <group name="items" id="1" dimensionType="groupSizeEncoding">
+      <data name="value" id="1" type="varData"/>
+    </group>
+  </sbe:message>
+  <sbe:message name="ScoredArrayReply" id="8" description="(member, native score) pairs (ZRANGE WITHSCORES)">
+    <group name="items" id="1" dimensionType="groupSizeEncoding">
+      <field name="score"  id="1" type="double"/>
+      <data  name="member" id="2" type="varData"/>
+    </group>
+  </sbe:message>
+  <sbe:message name="NullableArrayReply" id="9" description="array whose elements may be nil (HMGET/MGET)">
+    <group name="items" id="1" dimensionType="groupSizeEncoding">
+      <field name="present" id="1" type="uint8"/>
+      <data  name="value"   id="2" type="varData"/>
+    </group>
+  </sbe:message>
+  <!-- A script's arbitrary, possibly nested RESP result. SBE groups do not nest
+       arbitrarily, so the tree is flattened into a pre-order node sequence: each
+       array/map node declares childCount direct children that follow it. type:
+       0 nil, 1 int(intValue), 2 bulk(bytes), 3 status(bytes), 4 error(bytes),
+       5 array(childCount), 6 map(childCount pairs -> 2*childCount child nodes). -->
+  <sbe:message name="RespValueReply" id="10" description="flattened RESP tree (EVAL / EVALSHA)">
+    <group name="nodes" id="1" dimensionType="groupSizeEncoding">
+      <field name="type"       id="1" type="uint8"/>
+      <field name="intValue"   id="2" type="int64"/>
+      <field name="childCount" id="3" type="uint32"/>
+      <data  name="bytes"      id="4" type="varData"/>
+    </group>
+  </sbe:message>
+  <sbe:message name="MapReply" id="11" description="key/value pairs (e.g. GOBLIN.MEMORY)">
+    <group name="entries" id="1" dimensionType="groupSizeEncoding">
+      <data name="key"   id="1" type="varData"/>
+      <data name="value" id="2" type="varData"/>
+    </group>
+  </sbe:message>
+  <!-- Unsolicited Pub/Sub delivery and subscription acknowledgement. kind:
+       0 message, 1 pmessage, 2 subscribe, 3 psubscribe, 4 unsubscribe,
+       5 punsubscribe. Unused var-data fields are empty. -->
+  <sbe:message name="PubSubPush" id="12" description="asynchronous Pub/Sub delivery or acknowledgement">
+    <field name="kind" id="1" type="uint8"/>
+    <field name="subscriptionCount" id="2" type="uint32"/>
+    <data name="pattern" id="3" type="varData"/>
+    <data name="channel" id="4" type="varData"/>
+    <data name="payload" id="5" type="varData"/>
+  </sbe:message>
+  <sbe:message name="PubSubNumSubReply" id="13" description="PUBSUB NUMSUB channel/count pairs">
+    <group name="items" id="1" dimensionType="groupSizeEncoding">
+      <field name="subscriberCount" id="1" type="uint32"/>
+      <data name="channel" id="2" type="varData"/>
+    </group>
+  </sbe:message>
+  <sbe:message name="NullableDoubleArrayReply" id="14" description="ordered nullable native doubles (ZMSCORE)">
+    <group name="items" id="1" dimensionType="groupSizeEncoding">
+      <field name="present" id="1" type="uint8"/>
+      <field name="value" id="2" type="double"/>
+    </group>
+  </sbe:message>
+  <sbe:message name="ScoredScanReply" id="15" description="ZSCAN cursor and (member, native score) page">
+    <field name="nextCursor" id="1" type="uint64"/>
+    <group name="items" id="2" dimensionType="groupSizeEncoding">
+      <field name="score" id="1" type="double"/>
+      <data name="member" id="2" type="varData"/>
+    </group>
+  </sbe:message>
+
+  <sbe:message name="StringScanReply" id="125" description="cursor and flat string page (SCAN/HSCAN)">
+    <field name="nextCursor" id="1" type="uint64"/>
+    <group name="items" id="2" dimensionType="groupSizeEncoding">
+      <data name="value" id="1" type="varData"/>
+    </group>
+  </sbe:message>
+
+  <!-- ================= Request messages (ids 16+, appended densely) ============== -->
+  <sbe:message name="Ping" id="16" description="PING -> StatusReply PONG"/>
+
+  <!-- ZADD flags: 0x01 NX, 0x02 XX, 0x04 GT, 0x08 LT, 0x10 CH,
+       0x20 INCR. INCR requires exactly one member and replies DoubleReply/NilReply. -->
+  <sbe:message name="ZAdd" id="17" description="ZADD key [score member]... -> IntReply">
+    <field name="flags" id="1" type="uint8"/>
+    <group name="members" id="2" dimensionType="groupSizeEncoding">
+      <field name="score" id="1" type="double"/>
+      <data  name="member" id="2" type="varData"/>
+    </group>
+    <data name="key" id="3" type="varData"/>
+  </sbe:message>
+
+  <sbe:message name="ZCard" id="18" description="ZCARD key -> IntReply">
+    <data name="key" id="1" type="varData"/>
+  </sbe:message>
+
+  <sbe:message name="ZScore" id="19" description="ZSCORE key member -> DoubleReply | NilReply">
+    <data name="key"    id="1" type="varData"/>
+    <data name="member" id="2" type="varData"/>
+  </sbe:message>
+
+  <sbe:message name="ZRank" id="20" description="ZRANK key member -> IntReply | NilReply">
+    <data name="key"    id="1" type="varData"/>
+    <data name="member" id="2" type="varData"/>
+  </sbe:message>
+
+  <!-- ZRANGE key start stop [WITHSCORES]: fixed block (start, stop, flags) then key.
+       withScores=0 -> ArrayReply; withScores=1 -> ScoredArrayReply (native doubles).
+       The `rev` flag folds in ZREVRANGE. -->
+  <sbe:message name="ZRange" id="21" description="ZRANGE/ZREVRANGE key start stop [WITHSCORES]">
+    <field name="start"      id="1" type="int64"/>
+    <field name="stop"       id="2" type="int64"/>
+    <field name="withScores" id="3" type="uint8"/>
+    <field name="rev"        id="4" type="uint8"/>
+    <data  name="key"        id="5" type="varData"/>
+  </sbe:message>
+
+  <!-- ===================== String commands (batch 1, ids 22-33) ================= -->
+  <sbe:message name="Get"    id="22" description="GET key -> BulkReply | NilReply">
+    <data name="key" id="1" type="varData"/>
+  </sbe:message>
+
+  <!-- SET key value [NX|XX] [GET] [EX|PX|EXAT|PXAT n | KEEPTTL]. flags bits:
+       0x01 NX, 0x02 XX, 0x04 GET, 0x08 KEEPTTL. expireMode: 0 none, 1 EX, 2 PX,
+       3 EXAT, 4 PXAT (expireValue is the amount). -> StatusReply | BulkReply | NilReply -->
+  <sbe:message name="Set" id="23" description="SET key value [opts]">
+    <field name="flags"       id="1" type="uint8"/>
+    <field name="expireMode"  id="2" type="uint8"/>
+    <field name="expireValue" id="3" type="int64"/>
+    <data  name="key"         id="4" type="varData"/>
+    <data  name="value"       id="5" type="varData"/>
+  </sbe:message>
+
+  <sbe:message name="GetSet" id="24" description="GETSET key value -> BulkReply | NilReply">
+    <data name="key"   id="1" type="varData"/>
+    <data name="value" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="SetNx"  id="25" description="SETNX key value -> IntReply">
+    <data name="key"   id="1" type="varData"/>
+    <data name="value" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="GetDel" id="26" description="GETDEL key -> BulkReply | NilReply">
+    <data name="key" id="1" type="varData"/>
+  </sbe:message>
+  <sbe:message name="StrLen" id="27" description="STRLEN key -> IntReply">
+    <data name="key" id="1" type="varData"/>
+  </sbe:message>
+  <sbe:message name="Append" id="28" description="APPEND key value -> IntReply">
+    <data name="key"   id="1" type="varData"/>
+    <data name="value" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="Incr"   id="29" description="INCR key -> IntReply | ErrorReply">
+    <data name="key" id="1" type="varData"/>
+  </sbe:message>
+  <sbe:message name="Decr"   id="30" description="DECR key -> IntReply | ErrorReply">
+    <data name="key" id="1" type="varData"/>
+  </sbe:message>
+  <sbe:message name="IncrBy" id="31" description="INCRBY key delta -> IntReply | ErrorReply">
+    <field name="delta" id="1" type="int64"/>
+    <data  name="key"   id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="DecrBy" id="32" description="DECRBY key delta -> IntReply | ErrorReply">
+    <field name="delta" id="1" type="int64"/>
+    <data  name="key"   id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="IncrByFloat" id="33" description="INCRBYFLOAT key delta -> BulkReply | ErrorReply">
+    <field name="delta" id="1" type="double"/>
+    <data  name="key"   id="2" type="varData"/>
+  </sbe:message>
+
+  <!-- ===================== Keyspace / TTL (batch 2, ids 34-45) ================== -->
+  <sbe:message name="Del"    id="34" description="DEL key... -> IntReply (count removed)">
+    <group name="keys" id="1" dimensionType="groupSizeEncoding">
+      <data name="key" id="1" type="varData"/>
+    </group>
+  </sbe:message>
+  <sbe:message name="Exists" id="35" description="EXISTS key... -> IntReply (count present)">
+    <group name="keys" id="1" dimensionType="groupSizeEncoding">
+      <data name="key" id="1" type="varData"/>
+    </group>
+  </sbe:message>
+  <sbe:message name="Type"   id="36" description="TYPE key -> StatusReply (string/zset/hash/none)">
+    <data name="key" id="1" type="varData"/>
+  </sbe:message>
+
+  <!-- EXPIRE family: native amount + flags (0x01 NX, 0x02 XX, 0x04 GT, 0x08 LT,
+       matching store.hpp ExpireFlag). EXPIRE/EXPIREAT are seconds, PEXPIRE/PEXPIREAT
+       milliseconds; the *AT variants are absolute. -> IntReply | ErrorReply. -->
+  <sbe:message name="Expire"    id="37" description="EXPIRE key seconds [flags]">
+    <field name="amount" id="1" type="int64"/>
+    <field name="flags"  id="2" type="uint8"/>
+    <data  name="key"    id="3" type="varData"/>
+  </sbe:message>
+  <sbe:message name="PExpire"   id="38" description="PEXPIRE key ms [flags]">
+    <field name="amount" id="1" type="int64"/>
+    <field name="flags"  id="2" type="uint8"/>
+    <data  name="key"    id="3" type="varData"/>
+  </sbe:message>
+  <sbe:message name="ExpireAt"  id="39" description="EXPIREAT key ts-seconds [flags]">
+    <field name="amount" id="1" type="int64"/>
+    <field name="flags"  id="2" type="uint8"/>
+    <data  name="key"    id="3" type="varData"/>
+  </sbe:message>
+  <sbe:message name="PExpireAt" id="40" description="PEXPIREAT key ts-ms [flags]">
+    <field name="amount" id="1" type="int64"/>
+    <field name="flags"  id="2" type="uint8"/>
+    <data  name="key"    id="3" type="varData"/>
+  </sbe:message>
+
+  <sbe:message name="Ttl"         id="41" description="TTL key -> IntReply (seconds; -1/-2)">
+    <data name="key" id="1" type="varData"/>
+  </sbe:message>
+  <sbe:message name="PTtl"        id="42" description="PTTL key -> IntReply (ms; -1/-2)">
+    <data name="key" id="1" type="varData"/>
+  </sbe:message>
+  <sbe:message name="Persist"     id="43" description="PERSIST key -> IntReply (0/1)">
+    <data name="key" id="1" type="varData"/>
+  </sbe:message>
+  <sbe:message name="ExpireTime"  id="44" description="EXPIRETIME key -> IntReply (unix seconds; -1/-2)">
+    <data name="key" id="1" type="varData"/>
+  </sbe:message>
+  <sbe:message name="PExpireTime" id="45" description="PEXPIRETIME key -> IntReply (unix ms; -1/-2)">
+    <data name="key" id="1" type="varData"/>
+  </sbe:message>
+
+  <!-- ========================= Hash commands (batch 3, ids 46-57) =============== -->
+  <!-- HSET key [field value]...: a group of (field, value) then the key (like ZADD). -->
+  <sbe:message name="HSet" id="46" description="HSET key [field value]... -> IntReply">
+    <group name="entries" id="1" dimensionType="groupSizeEncoding">
+      <data name="field" id="1" type="varData"/>
+      <data name="value" id="2" type="varData"/>
+    </group>
+    <data name="key" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="HSetNx" id="47" description="HSETNX key field value -> IntReply">
+    <data name="key"   id="1" type="varData"/>
+    <data name="field" id="2" type="varData"/>
+    <data name="value" id="3" type="varData"/>
+  </sbe:message>
+  <sbe:message name="HGet" id="48" description="HGET key field -> BulkReply | NilReply">
+    <data name="key"   id="1" type="varData"/>
+    <data name="field" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="HMGet" id="49" description="HMGET key field... -> NullableArrayReply">
+    <group name="fields" id="1" dimensionType="groupSizeEncoding">
+      <data name="field" id="1" type="varData"/>
+    </group>
+    <data name="key" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="HDel" id="50" description="HDEL key field... -> IntReply (count removed)">
+    <group name="fields" id="1" dimensionType="groupSizeEncoding">
+      <data name="field" id="1" type="varData"/>
+    </group>
+    <data name="key" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="HGetAll" id="51" description="HGETALL key -> ArrayReply [field value]...">
+    <data name="key" id="1" type="varData"/>
+  </sbe:message>
+  <sbe:message name="HKeys" id="52" description="HKEYS key -> ArrayReply of fields">
+    <data name="key" id="1" type="varData"/>
+  </sbe:message>
+  <sbe:message name="HVals" id="53" description="HVALS key -> ArrayReply of values">
+    <data name="key" id="1" type="varData"/>
+  </sbe:message>
+  <sbe:message name="HLen" id="54" description="HLEN key -> IntReply">
+    <data name="key" id="1" type="varData"/>
+  </sbe:message>
+  <sbe:message name="HExists" id="55" description="HEXISTS key field -> IntReply (0/1)">
+    <data name="key"   id="1" type="varData"/>
+    <data name="field" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="HStrLen" id="56" description="HSTRLEN key field -> IntReply">
+    <data name="key"   id="1" type="varData"/>
+    <data name="field" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="HIncrBy" id="57" description="HINCRBY key field delta -> IntReply | ErrorReply">
+    <field name="delta" id="1" type="int64"/>
+    <data  name="key"   id="2" type="varData"/>
+    <data  name="field" id="3" type="varData"/>
+  </sbe:message>
+
+  <!-- ================ Standard-command tail (batch 4, ids 58-65) ================ -->
+  <sbe:message name="ZRevRank" id="58" description="ZREVRANK key member -> IntReply | NilReply">
+    <data name="key"    id="1" type="varData"/>
+    <data name="member" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="ZRem" id="59" description="ZREM key member... -> IntReply (count removed)">
+    <group name="members" id="1" dimensionType="groupSizeEncoding">
+      <data name="member" id="1" type="varData"/>
+    </group>
+    <data name="key" id="2" type="varData"/>
+  </sbe:message>
+  <!-- Native score bounds (min/max may be +/-inf); the exclusive flags are the "("
+       markers RESP parses from the ASCII form. -> IntReply -->
+  <sbe:message name="ZRemRangeByScore" id="60" description="ZREMRANGEBYSCORE key min max">
+    <field name="min"          id="1" type="double"/>
+    <field name="minExclusive" id="2" type="uint8"/>
+    <field name="max"          id="3" type="double"/>
+    <field name="maxExclusive" id="4" type="uint8"/>
+    <data  name="key"          id="5" type="varData"/>
+  </sbe:message>
+
+  <sbe:message name="GetRange" id="61" description="GETRANGE key start end -> BulkReply">
+    <field name="start" id="1" type="int64"/>
+    <field name="end"   id="2" type="int64"/>
+    <data  name="key"   id="3" type="varData"/>
+  </sbe:message>
+  <!-- `byteOffset` not `offset`: SBE flyweights already have a built-in offset(). -->
+  <sbe:message name="SetRange" id="62" description="SETRANGE key offset value -> IntReply | ErrorReply">
+    <field name="byteOffset" id="1" type="int64"/>
+    <data  name="key"        id="2" type="varData"/>
+    <data  name="value"      id="3" type="varData"/>
+  </sbe:message>
+  <sbe:message name="MSet" id="63" description="MSET key value... -> StatusReply">
+    <group name="pairs" id="1" dimensionType="groupSizeEncoding">
+      <data name="key"   id="1" type="varData"/>
+      <data name="value" id="2" type="varData"/>
+    </group>
+  </sbe:message>
+  <sbe:message name="MGet" id="64" description="MGET key... -> NullableArrayReply">
+    <group name="keys" id="1" dimensionType="groupSizeEncoding">
+      <data name="key" id="1" type="varData"/>
+    </group>
+  </sbe:message>
+  <sbe:message name="Echo" id="65" description="ECHO message -> BulkReply">
+    <data name="message" id="1" type="varData"/>
+  </sbe:message>
+
+  <!-- =================== GOBLIN.* native commands (batch 5, ids 66-76) ========== -->
+  <sbe:message name="GoblinCad" id="66" description="GOBLIN.CAD key token -> IntReply (1/0)">
+    <data name="key"   id="1" type="varData"/>
+    <data name="token" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="GoblinCaExpire" id="67" description="GOBLIN.CAEXPIRE key token ms -> IntReply">
+    <field name="ms"    id="1" type="int64"/>
+    <data  name="key"   id="2" type="varData"/>
+    <data  name="token" id="3" type="varData"/>
+  </sbe:message>
+  <sbe:message name="GoblinCas" id="68" description="GOBLIN.CAS key token value -> StatusReply OK | IntReply 0">
+    <data name="key"   id="1" type="varData"/>
+    <data name="token" id="2" type="varData"/>
+    <data name="value" id="3" type="varData"/>
+  </sbe:message>
+  <!-- mode: 0 LINEAR, 1 EXP, 2 STEP. Native now/hl/k; reply carries native weights. -->
+  <sbe:message name="GoblinTdRescore" id="69" description="GOBLIN.TD_LEADERBOARD_RESCORE -> ScoredArrayReply">
+    <field name="now"  id="1" type="double"/>
+    <field name="hl"   id="2" type="double"/>
+    <field name="k"    id="3" type="int64"/>
+    <field name="mode" id="4" type="uint8"/>
+    <data  name="key"  id="5" type="varData"/>
+  </sbe:message>
+  <sbe:message name="GoblinIncrEx" id="70" description="GOBLIN.INCREX key seconds -> IntReply | ErrorReply">
+    <field name="seconds" id="1" type="int64"/>
+    <data  name="key"     id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="GoblinZWindow" id="71" description="GOBLIN.ZWINDOW key now window limit member -> IntReply">
+    <field name="now"    id="1" type="double"/>
+    <field name="window" id="2" type="double"/>
+    <field name="limit"  id="3" type="int64"/>
+    <data  name="key"    id="4" type="varData"/>
+    <data  name="member" id="5" type="varData"/>
+  </sbe:message>
+  <sbe:message name="GoblinIncrBound" id="72" description="GOBLIN.INCRBOUND key delta max -> IntReply">
+    <field name="delta" id="1" type="int64"/>
+    <field name="max"   id="2" type="int64"/>
+    <data  name="key"   id="3" type="varData"/>
+  </sbe:message>
+  <sbe:message name="GoblinDecrPos" id="73" description="GOBLIN.DECRPOS key -> IntReply (new or -1)">
+    <data name="key" id="1" type="varData"/>
+  </sbe:message>
+  <sbe:message name="GoblinHCad" id="74" description="GOBLIN.HCAD key field expected -> IntReply (1/0)">
+    <data name="key"      id="1" type="varData"/>
+    <data name="field"    id="2" type="varData"/>
+    <data name="expected" id="3" type="varData"/>
+  </sbe:message>
+  <!-- value stays a byte string (the exact form stored); the server parses it to a
+       double only for the greater-than comparison, matching RESP. -->
+  <sbe:message name="GoblinHSetGt" id="75" description="GOBLIN.HSETGT key field value -> IntReply | ErrorReply">
+    <data name="key"   id="1" type="varData"/>
+    <data name="field" id="2" type="varData"/>
+    <data name="value" id="3" type="varData"/>
+  </sbe:message>
+  <sbe:message name="GoblinClaim" id="76" description="GOBLIN.CLAIM claimKey resultKey token seconds -> BulkReply | NilReply | ErrorReply">
+    <field name="seconds"   id="1" type="int64"/>
+    <data  name="claimKey"  id="2" type="varData"/>
+    <data  name="resultKey" id="3" type="varData"/>
+    <data  name="token"     id="4" type="varData"/>
+  </sbe:message>
+
+  <!-- ======================== Admin (batch 6, ids 77-78) ======================= -->
+  <!-- density <= 0 means "use the default packing density" (the RESP form omits it). -->
+  <sbe:message name="GoblinOptimize" id="77" description="GOBLIN.OPTIMIZE key [density] -> IntReply | NilReply | ErrorReply">
+    <field name="density" id="1" type="double"/>
+    <data  name="key"     id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="Info" id="78" description="INFO -> BulkReply (server/memory fields)"/>
+
+  <!-- ========================= Scripting (batch 7, ids 79-81) ================== -->
+  <!-- One message per verb, with a language byte selecting the engine: 0 Lua,
+       1 Luau, 2 Wren, 3 Tcl, 4 MicroPython, 5 QuickJS. keys/args are native groups
+       (no numkeys to parse). Reply: RespValueReply (the script's RESP result). -->
+  <sbe:message name="Eval" id="79" description="EVAL/lang.EVAL script numkeys keys args -> RespValueReply">
+    <field name="language" id="1" type="uint8"/>
+    <group name="keys" id="2" dimensionType="groupSizeEncoding">
+      <data name="key" id="1" type="varData"/>
+    </group>
+    <group name="args" id="3" dimensionType="groupSizeEncoding">
+      <data name="arg" id="1" type="varData"/>
+    </group>
+    <data name="script" id="4" type="varData"/>
+  </sbe:message>
+  <sbe:message name="EvalSha" id="80" description="EVALSHA/lang.EVALSHA sha numkeys keys args -> RespValueReply">
+    <field name="language" id="1" type="uint8"/>
+    <group name="keys" id="2" dimensionType="groupSizeEncoding">
+      <data name="key" id="1" type="varData"/>
+    </group>
+    <group name="args" id="3" dimensionType="groupSizeEncoding">
+      <data name="arg" id="1" type="varData"/>
+    </group>
+    <data name="sha" id="4" type="varData"/>
+  </sbe:message>
+  <sbe:message name="Script" id="81" description="SCRIPT/lang.SCRIPT subcommand args -> RespValueReply">
+    <field name="language" id="1" type="uint8"/>
+    <group name="args" id="2" dimensionType="groupSizeEncoding">
+      <data name="arg" id="1" type="varData"/>
+    </group>
+  </sbe:message>
+
+  <!-- ===================== Admin persistence (batch 8, ids 82-84) =============== -->
+  <sbe:message name="GoblinMemory" id="82" description="GOBLIN.MEMORY key -> MapReply | NilReply">
+    <data name="key" id="1" type="varData"/>
+  </sbe:message>
+  <!-- mode bit 0: accelerator; bit 1: background (BGSAVE). -->
+  <sbe:message name="GoblinSave" id="83" description="SAVE/BGSAVE path [mode] -> StatusReply | ErrorReply">
+    <field name="accel" id="1" type="uint8"/>
+    <data  name="path"  id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="GoblinLoad" id="84" description="GOBLIN.LOAD path -> IntReply (keys) | ErrorReply">
+    <data name="path" id="1" type="varData"/>
+  </sbe:message>
+
+  <!-- ============================ Lists (batch 9, ids 85-95) ================== -->
+  <!-- implementation: 0 selected default, 1 PMA, 2 segmented. It only affects
+       creation on a push; an existing list retains its representation. -->
+  <sbe:message name="LPush" id="85" description="LPUSH/LPUSHX key value... -> IntReply">
+    <field name="implementation" id="1" type="uint8"/>
+    <field name="onlyIfExists"   id="2" type="uint8"/>
+    <group name="values" id="3" dimensionType="groupSizeEncoding">
+      <data name="value" id="1" type="varData"/>
+    </group>
+    <data name="key" id="4" type="varData"/>
+  </sbe:message>
+  <sbe:message name="RPush" id="86" description="RPUSH/RPUSHX key value... -> IntReply">
+    <field name="implementation" id="1" type="uint8"/>
+    <field name="onlyIfExists"   id="2" type="uint8"/>
+    <group name="values" id="3" dimensionType="groupSizeEncoding">
+      <data name="value" id="1" type="varData"/>
+    </group>
+    <data name="key" id="4" type="varData"/>
+  </sbe:message>
+  <!-- count=-1 is the scalar form; count>=0 is the counted array form. -->
+  <sbe:message name="LPop" id="87" description="LPOP key [count] -> BulkReply/NilReply/ArrayReply">
+    <field name="count" id="1" type="int64"/>
+    <data name="key" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="RPop" id="88" description="RPOP key [count] -> BulkReply/NilReply/ArrayReply">
+    <field name="count" id="1" type="int64"/>
+    <data name="key" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="LLen" id="89" description="LLEN key -> IntReply">
+    <data name="key" id="1" type="varData"/>
+  </sbe:message>
+  <sbe:message name="LIndex" id="90" description="LINDEX key index -> BulkReply | NilReply">
+    <field name="index" id="1" type="int64"/>
+    <data name="key" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="LRange" id="91" description="LRANGE key start stop -> ArrayReply">
+    <field name="start" id="1" type="int64"/>
+    <field name="stop"  id="2" type="int64"/>
+    <data name="key" id="3" type="varData"/>
+  </sbe:message>
+  <sbe:message name="LSet" id="92" description="LSET key index value -> StatusReply | ErrorReply">
+    <field name="index" id="1" type="int64"/>
+    <data name="key"   id="2" type="varData"/>
+    <data name="value" id="3" type="varData"/>
+  </sbe:message>
+  <sbe:message name="LTrim" id="93" description="LTRIM key start stop -> StatusReply">
+    <field name="start" id="1" type="int64"/>
+    <field name="stop"  id="2" type="int64"/>
+    <data name="key" id="3" type="varData"/>
+  </sbe:message>
+  <sbe:message name="LRem" id="94" description="LREM key count value -> IntReply">
+    <field name="count" id="1" type="int64"/>
+    <data name="key"   id="2" type="varData"/>
+    <data name="value" id="3" type="varData"/>
+  </sbe:message>
+  <sbe:message name="LInsert" id="95" description="LINSERT key BEFORE|AFTER pivot value -> IntReply">
+    <field name="before" id="1" type="uint8"/>
+    <data name="key"   id="2" type="varData"/>
+    <data name="pivot" id="3" type="varData"/>
+    <data name="value" id="4" type="varData"/>
+  </sbe:message>
+
+  <!-- =========================== Pub/Sub (batch 10, ids 96-101) ============== -->
+  <sbe:message name="Subscribe" id="96" description="SUBSCRIBE channel... -> PubSubPush acknowledgement(s)">
+    <group name="channels" id="1" dimensionType="groupSizeEncoding">
+      <data name="channel" id="1" type="varData"/>
+    </group>
+  </sbe:message>
+  <sbe:message name="Unsubscribe" id="97" description="UNSUBSCRIBE [channel...] -> PubSubPush acknowledgement(s)">
+    <group name="channels" id="1" dimensionType="groupSizeEncoding">
+      <data name="channel" id="1" type="varData"/>
+    </group>
+  </sbe:message>
+  <sbe:message name="PSubscribe" id="98" description="PSUBSCRIBE pattern... -> PubSubPush acknowledgement(s)">
+    <group name="patterns" id="1" dimensionType="groupSizeEncoding">
+      <data name="pattern" id="1" type="varData"/>
+    </group>
+  </sbe:message>
+  <sbe:message name="PUnsubscribe" id="99" description="PUNSUBSCRIBE [pattern...] -> PubSubPush acknowledgement(s)">
+    <group name="patterns" id="1" dimensionType="groupSizeEncoding">
+      <data name="pattern" id="1" type="varData"/>
+    </group>
+  </sbe:message>
+  <sbe:message name="Publish" id="100" description="PUBLISH channel payload -> IntReply">
+    <data name="channel" id="1" type="varData"/>
+    <data name="payload" id="2" type="varData"/>
+  </sbe:message>
+  <!-- operation: 0 CHANNELS (zero args or one glob), 1 NUMSUB (channels),
+       2 NUMPAT (zero args). -->
+  <sbe:message name="PubSub" id="101" description="PUBSUB introspection">
+    <field name="operation" id="1" type="uint8"/>
+    <group name="args" id="2" dimensionType="groupSizeEncoding">
+      <data name="arg" id="1" type="varData"/>
+    </group>
+  </sbe:message>
+
+  <!-- ============================ Sets (batch 11, ids 102-118) ================= -->
+  <!-- Redis set type (not string SET, which is id 23). Multi-member groups trail
+       the key the same way HDEL trails its field group. -->
+  <sbe:message name="SAdd" id="102" description="SADD key member... -> IntReply">
+    <group name="members" id="1" dimensionType="groupSizeEncoding">
+      <data name="member" id="1" type="varData"/>
+    </group>
+    <data name="key" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="SRem" id="103" description="SREM key member... -> IntReply">
+    <group name="members" id="1" dimensionType="groupSizeEncoding">
+      <data name="member" id="1" type="varData"/>
+    </group>
+    <data name="key" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="SCard" id="104" description="SCARD key -> IntReply">
+    <data name="key" id="1" type="varData"/>
+  </sbe:message>
+  <sbe:message name="SIsMember" id="105" description="SISMEMBER key member -> IntReply">
+    <data name="key" id="1" type="varData"/>
+    <data name="member" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="SMIsMember" id="106" description="SMISMEMBER key member... -> ArrayReply of 0/1">
+    <group name="members" id="1" dimensionType="groupSizeEncoding">
+      <data name="member" id="1" type="varData"/>
+    </group>
+    <data name="key" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="SMembers" id="107" description="SMEMBERS key -> ArrayReply">
+    <data name="key" id="1" type="varData"/>
+  </sbe:message>
+  <!-- count=-1 is the scalar form; count>=0 is the counted array form. -->
+  <sbe:message name="SPop" id="108" description="SPOP key [count] -> BulkReply/NilReply/ArrayReply">
+    <field name="count" id="1" type="int64"/>
+    <data name="key" id="2" type="varData"/>
+  </sbe:message>
+  <!-- count=-1 scalar; count>=0 unique sample; count&lt;0 with-replacement draws. -->
+  <sbe:message name="SRandMember" id="109" description="SRANDMEMBER key [count] -> Bulk/Nil/Array">
+    <field name="count" id="1" type="int64"/>
+    <data name="key" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="SMove" id="110" description="SMOVE source destination member -> IntReply">
+    <data name="source" id="1" type="varData"/>
+    <data name="destination" id="2" type="varData"/>
+    <data name="member" id="3" type="varData"/>
+  </sbe:message>
+  <sbe:message name="SInter" id="111" description="SINTER key... -> ArrayReply">
+    <group name="keys" id="1" dimensionType="groupSizeEncoding">
+      <data name="key" id="1" type="varData"/>
+    </group>
+  </sbe:message>
+  <sbe:message name="SUnion" id="112" description="SUNION key... -> ArrayReply">
+    <group name="keys" id="1" dimensionType="groupSizeEncoding">
+      <data name="key" id="1" type="varData"/>
+    </group>
+  </sbe:message>
+  <sbe:message name="SDiff" id="113" description="SDIFF key... -> ArrayReply">
+    <group name="keys" id="1" dimensionType="groupSizeEncoding">
+      <data name="key" id="1" type="varData"/>
+    </group>
+  </sbe:message>
+  <sbe:message name="SInterStore" id="114" description="SINTERSTORE destination key... -> IntReply">
+    <group name="keys" id="1" dimensionType="groupSizeEncoding">
+      <data name="key" id="1" type="varData"/>
+    </group>
+    <data name="destination" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="SUnionStore" id="115" description="SUNIONSTORE destination key... -> IntReply">
+    <group name="keys" id="1" dimensionType="groupSizeEncoding">
+      <data name="key" id="1" type="varData"/>
+    </group>
+    <data name="destination" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="SDiffStore" id="116" description="SDIFFSTORE destination key... -> IntReply">
+    <group name="keys" id="1" dimensionType="groupSizeEncoding">
+      <data name="key" id="1" type="varData"/>
+    </group>
+    <data name="destination" id="2" type="varData"/>
+  </sbe:message>
+  <!-- limit 0 means no early-exit cap. -->
+  <sbe:message name="SInterCard" id="117" description="SINTERCARD keys [LIMIT limit] -> IntReply">
+    <field name="limit" id="1" type="int64"/>
+    <group name="keys" id="2" dimensionType="groupSizeEncoding">
+      <data name="key" id="1" type="varData"/>
+    </group>
+  </sbe:message>
+  <!-- match empty string means no MATCH filter. count is the COUNT hint. -->
+  <sbe:message name="SScan" id="118" description="SSCAN key cursor [MATCH] [COUNT] -> ArrayReply">
+    <field name="cursor" id="1" type="uint64"/>
+    <field name="count"  id="2" type="int64"/>
+    <data name="key"   id="3" type="varData"/>
+    <data name="match" id="4" type="varData"/>
+  </sbe:message>
+
+  <!-- ================= Sorted-set completion (batch 12, ids 119-124) ========== -->
+  <sbe:message name="ZIncrBy" id="119" description="ZINCRBY key increment member -> DoubleReply">
+    <field name="increment" id="1" type="double"/>
+    <data name="key" id="2" type="varData"/>
+    <data name="member" id="3" type="varData"/>
+  </sbe:message>
+  <!-- limitCount -1 means unlimited. Bounds are normalized min then max even
+       when reverse is set; offset applies in traversal order. -->
+  <sbe:message name="ZRangeByScore" id="120" description="ZRANGE BYSCORE [REV] [LIMIT] [WITHSCORES]">
+    <field name="min" id="1" type="double"/>
+    <field name="max" id="2" type="double"/>
+    <field name="limitOffset" id="3" type="uint64"/>
+    <field name="limitCount" id="4" type="int64"/>
+    <field name="minExclusive" id="5" type="uint8"/>
+    <field name="maxExclusive" id="6" type="uint8"/>
+    <field name="reverse" id="7" type="uint8"/>
+    <field name="withScores" id="8" type="uint8"/>
+    <data name="key" id="9" type="varData"/>
+  </sbe:message>
+  <sbe:message name="ZCount" id="121" description="ZCOUNT key min max -> IntReply">
+    <field name="min" id="1" type="double"/>
+    <field name="max" id="2" type="double"/>
+    <field name="minExclusive" id="3" type="uint8"/>
+    <field name="maxExclusive" id="4" type="uint8"/>
+    <data name="key" id="5" type="varData"/>
+  </sbe:message>
+  <sbe:message name="ZMScore" id="122" description="ZMSCORE key member... -> NullableDoubleArrayReply">
+    <group name="members" id="1" dimensionType="groupSizeEncoding">
+      <data name="member" id="1" type="varData"/>
+    </group>
+    <data name="key" id="2" type="varData"/>
+  </sbe:message>
+  <sbe:message name="ZPop" id="123" description="ZPOPMIN/ZPOPMAX key count -> ScoredArrayReply">
+    <field name="count" id="1" type="uint64"/>
+    <field name="maximum" id="2" type="uint8"/>
+    <data name="key" id="3" type="varData"/>
+  </sbe:message>
+  <sbe:message name="ZScan" id="124" description="ZSCAN key cursor [MATCH] [COUNT] -> ScoredScanReply">
+    <field name="cursor" id="1" type="uint64"/>
+    <field name="count" id="2" type="uint64"/>
+    <field name="hasMatch" id="3" type="uint8"/>
+    <data name="key" id="4" type="varData"/>
+    <data name="match" id="5" type="varData"/>
+  </sbe:message>
+
+  <!-- ================= Bounded iteration (batch 13, ids 126-127) =========== -->
+  <sbe:message name="Scan" id="126" description="SCAN cursor [MATCH] [COUNT] [TYPE] -> StringScanReply">
+    <field name="cursor" id="1" type="uint64"/>
+    <field name="count" id="2" type="uint64"/>
+    <field name="hasMatch" id="3" type="uint8"/>
+    <field name="hasType" id="4" type="uint8"/>
+    <data name="match" id="5" type="varData"/>
+    <data name="type" id="6" type="varData"/>
+  </sbe:message>
+  <sbe:message name="HScan" id="127" description="HSCAN key cursor [MATCH] [COUNT] [NOVALUES] -> StringScanReply">
+    <field name="cursor" id="1" type="uint64"/>
+    <field name="count" id="2" type="uint64"/>
+    <field name="hasMatch" id="3" type="uint8"/>
+    <field name="noValues" id="4" type="uint8"/>
+    <data name="key" id="5" type="varData"/>
+    <data name="match" id="6" type="varData"/>
+  </sbe:message>
+</sbe:messageSchema>

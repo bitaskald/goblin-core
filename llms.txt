@@ -1,0 +1,33 @@
+# Goblin Core
+
+> Goblin Core is alpha C++23 server software, published as a Homebrew bottle and signed Debian packages, that speaks the Redis RESP protocol and implements a focused subset centered on sorted sets (ZSETs) and hashes. It stores the same sorted-set data in about 51 bytes per member — roughly half of Redis 7.2.4, and about 35% under modern Redis 8.8 / Valkey 9.1, every engine measured on the same jemalloc 5.3.0 — and serves it faster; hashes get the same lean layout at about 45 bytes per field — roughly half of Redis 7.2.4, and 20–29% under modern Redis 8.8 / Valkey 9.1. This file is written for an operator installing, configuring, and running Goblin Core in production; it deliberately omits code internals.
+
+Goblin Core listens on a TCP port and speaks RESP, so existing Redis clients and `redis-cli` connect unchanged. It supports `PING`, the sorted-set commands `ZADD`, `ZCARD`, `ZSCORE`, `ZRANGE`, `ZREVRANGE`, `ZRANK`, `ZREVRANK`, `ZREM`, and the hash commands `HSET`, `HSETNX`, `HGET`, `HMGET`, `HDEL`, `HGETALL`, `HKEYS`, `HVALS`, `HLEN`, `HEXISTS`, `HSTRLEN`, `HINCRBY`, plus admin commands `GOBLIN.MEMORY` (per-key memory introspection), `GOBLIN.OPTIMIZE` (in-place compaction), `SAVE`/`BGSAVE` (point-in-time snapshots), and `GOBLIN.LOAD`. A key holds at most one type; a hash command on a zset key (or vice versa) returns the standard `WRONGTYPE` error. `GOBLIN.LOAD`/`--load` also import a Redis `dump.rdb` (Redis 2.6-7.2.x) to migrate sorted sets in (RDB hash import is not yet supported).
+
+It is NOT a full Redis replacement. There is no automatic snapshot scheduler or internal AOF. Durability is available through on-demand snapshots (`SAVE` / `BGSAVE` / `GOBLIN.LOAD` / `--load`) and external Kafka logging.
+
+## Install and run
+
+- macOS: `brew tap goblinreactor/tap https://brew.goblinreactor.com/homebrew-tap.git && brew install goblinreactor/tap/goblin-core && brew services start goblinreactor/tap/goblin-core`. The tested bottle is Apple Silicon on macOS 26 Tahoe.
+- Debian and Ubuntu: add the signed APT repository at `https://apt.goblinreactor.com/goblin-core.html`, then `sudo apt-get update && sudo apt-get install goblin-core && sudo systemctl enable --now goblin-core`. Packages cover amd64 on Ubuntu 22.04, 24.04, and 26.04 and Debian 12 and 13, plus arm64 on Ubuntu 26.04.
+- Build from source (needs CMake >= 3.25 and a C++23 compiler such as GCC 14+/Clang 18+): `cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release && cmake --build build-release`. Optionally `cmake --install build-release --prefix /usr/local`.
+- Run: `goblin-core --bind 0.0.0.0 --port 6379`. Defaults are bind `127.0.0.1` (localhost only) and port `6379`.
+- Connect with any Redis client: `redis-cli -p 6379 ZADD leaders 42 alice`.
+
+## Configure and operate
+
+- Memory: budget about 51 bytes per member after `GOBLIN.OPTIMIZE` (about 35% under Redis 8.8 or Valkey 9.1, and roughly half of older Redis 7.2.4; measured with every engine on the same jemalloc 5.3.0). A single member is capped at 64 KiB.
+- Hash memory: budget about 45 bytes per field (16-byte field + 16-byte value, flat across sizes) — roughly half of Redis 7.2.4, and about 20% under Redis 8.8 / 29% under Valkey 9.1, with smaller values widening the lead. Each field and value is capped at 64 KiB; keep larger values in a blob store (goblin-store.dev) with the key in the hash. On the quiet benchmark host Goblin Core leads every hash op (HSET/HGET/HGETALL) over the Redis family.
+- Fixed-width sorted sets: `--zset-implementation` can make ordinary `Z*` commands create packed integer- or UUID-member sets with binary32 or binary64 scores. The default remains `standard`; existing and restored keys retain their representation. All six packed layouts enable score run-length encoding by default; `--no-packed-zset-score-rle` opts out. See `docs/packed-zsets.md` or llms-full.txt for the six selector values.
+- Deployment pattern: bulk-load a set or hash, then run `GOBLIN.OPTIMIZE <key>` once before serving reads to compact it and repack the member/field index.
+- Fragmentation: sorted sets and hashes auto-compact — when reclaimable arena bytes pass the live bytes (past a ~1 MiB floor) the structure rebuilds itself, so update/delete-heavy keys bound their own footprint. `GOBLIN.OPTIMIZE <key>` forces it immediately; `--zset-chunk-bytes`/`--hash-chunk-bytes` tune the per-type arena chunk (power of two; zset min 64 KiB, hash min 128 KiB). See llms-full.txt for every flag.
+- Security: there is no authentication or TLS. Bind to a trusted interface only and put access control in front of it.
+- Durability: `SAVE [path [ACCEL|NOACCEL]]` is synchronous and replies `OK` only after the final file is fsynced and atomically installed. `BGSAVE` uses a copy-on-write child and returns immediately; `GOBLIN.SAVE` and `GOBLIN.BGSAVE` are aliases, and the default path is `dump.gcsn`. HugeTLB arenas disable `BGSAVE`, so use `SAVE` there. `--load` restores the snapshot on startup. The default accelerator is the routine-restart format; `NOACCEL` is the smaller upgrade/migration format.
+- Migration from Redis: `--load /path/dump.rdb` (or `GOBLIN.LOAD`) imports sorted sets from a Redis RDB file (Redis 2.6-7.2.x). Other types are skipped — including hashes, since RDB hash import is not yet supported (move Goblin Core hashes with a native `SAVE` snapshot); streams/modules abort. For Redis 7.4+ dumps, re-save under an older Redis or migrate over the wire (`SCAN` + `ZRANGE WITHSCORES` -> `ZADD`).
+
+## Reference
+
+- [Full operator guide (llms-full.txt)](https://github.com/bitaskald/goblin-core/blob/main/llms-full.txt): self-contained install, configuration, every command and flag, and a production checklist.
+- [README](https://github.com/bitaskald/goblin-core/blob/main/README.md): build, run, command surface, and flags.
+- [Benchmarks](https://github.com/bitaskald/goblin-core/blob/main/BENCHMARKS.md): memory and throughput versus Redis, with methodology.
+- [Performance and architecture overview](https://github.com/bitaskald/goblin-core/blob/main/PERFORMANCE_BRIEF.md): where the memory and speed wins come from.
